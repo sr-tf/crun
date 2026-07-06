@@ -3847,7 +3847,8 @@ exec_process_entrypoint (libcrun_context_t *context,
       ret = custom_handler->vtable->exec_func (custom_handler->cookie,
                                                container,
                                                exec_path,
-                                               process->args);
+                                               process->args,
+                                               process);
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, -ret, "exec container process failed with handler as `%s`", custom_handler->vtable->name);
 

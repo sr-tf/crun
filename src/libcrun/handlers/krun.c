@@ -23,8 +23,17 @@
 #include "../utils.h"
 #include "../linux.h"
 #include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <termios.h>
+#include <time.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <errno.h>
 #include <sys/param.h>
 #include <sys/types.h>
@@ -80,6 +89,41 @@
 #define PASST_FD_PARENT 0
 #define PASST_FD_CHILD 1
 
+/* The vsock port inside the microVM where the libkrun init exec server
+ * listens ("krun" in ASCII).  Enabled with the "krun.exec_server"
+ * annotation, it is used to implement exec for krun containers.
+ */
+#define KRUN_EXEC_VSOCK_PORT 0x6b72756e
+
+/* Path, inside the container rootfs, of the unix socket that libkrun
+ * connects to the exec server vsock port.  It lives in /tmp so that it
+ * can be created even when the VMM runs as a non-root user or the rootfs
+ * is read-only.
+ */
+#define KRUN_EXEC_SOCK_FILE "/tmp/.krun_exec.sock"
+
+/* How long to wait for the exec server in the microVM to become reachable.
+ * The VM might still be booting when the first exec request comes in.
+ */
+#define KRUN_EXEC_CONNECT_TIMEOUT_SEC 15
+
+/* Frame types for the exec server protocol.  Each frame is 1 byte of type
+ * followed by a 4 bytes little-endian payload length and the payload.
+ */
+#define EXEC_FRAME_HELLO 0
+#define EXEC_FRAME_REQUEST 1
+#define EXEC_FRAME_STDIN 2
+#define EXEC_FRAME_STDOUT 3
+#define EXEC_FRAME_STDERR 4
+#define EXEC_FRAME_STDIN_EOF 5
+#define EXEC_FRAME_WINSIZE 6
+#define EXEC_FRAME_EXIT 7
+#define EXEC_FRAME_ERROR 8
+#define EXEC_FRAME_SIGNAL 9
+
+#define EXEC_MAX_PAYLOAD (1024 * 1024)
+#define EXEC_IO_BUF_SIZE (64 * 1024)
+
 struct krun_config
 {
   void *handle;
@@ -93,6 +137,9 @@ struct krun_config
   bool has_kvm;
   bool has_awsnitro;
   int passt_fds[2];
+  int passt_launcher_fd;
+  pid_t passt_launcher_pid;
+  int kvm_fd;
   json_object *config_doc;
   json_object *config_tree;
   bool use_passt;
@@ -100,6 +147,9 @@ struct krun_config
 
 /* libkrun handler.  */
 #if HAVE_DLOPEN && HAVE_LIBKRUN
+
+static int libkrun_start_passt (struct krun_config *kconf);
+
 static int32_t
 libkrun_create_context (void *handle, libcrun_error_t *err)
 {
@@ -256,7 +306,7 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
   runtime_spec_schema_config_schema *def = container->container_def;
   int32_t (*krun_set_vm_config) (uint32_t ctx_id, uint8_t num_vcpus, uint32_t ram_mib);
   int32_t (*krun_add_net_unixstream) (uint32_t ctx_id, const char *c_path, int fd, uint8_t *const c_mac, uint32_t features, uint32_t flags);
-  int cpus, ram_mib, gpu_flags, nested_virt, ret;
+  int cpus, ram_mib, gpu_flags, nested_virt, exec_server, nofile, ret;
   cpu_set_t set;
 
   cpus = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.cpus", "cpus");
@@ -320,6 +370,122 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, -ret, "could not enable nested virtualization");
     }
+
+  /* Apply the rlimits from the OCI configuration inside the microVM, so
+     that the workload gets the same limits as with a regular container
+     instead of the guest kernel defaults.  The "krun.nofile" annotation
+     overrides RLIMIT_NOFILE: unlike the OCI rlimits, which are also
+     applied to the VMM process and are therefore bounded by the host
+     hard limit, it is only applied by the guest init.  */
+  nofile = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.nofile", "nofile");
+  if (nofile > 0 || (def && def->process && def->process->rlimits_len > 0))
+    {
+      int32_t (*krun_set_rlimits) (uint32_t ctx_id, const char *const rlimits[]);
+      size_t rlimits_len = def && def->process ? def->process->rlimits_len : 0;
+      cleanup_free char **rlimits_strv = NULL;
+      size_t i, n = 0;
+
+      krun_set_rlimits = dlsym (handle, "krun_set_rlimits");
+      if (krun_set_rlimits == NULL)
+        return crun_make_error (err, 0, "could not find symbol `krun_set_rlimits` in the krun library");
+
+      rlimits_strv = xmalloc0 ((rlimits_len + 2) * sizeof (char *));
+      for (i = 0; i < rlimits_len; i++)
+        {
+          runtime_spec_schema_config_schema_process_rlimits_element *rlimit = def->process->rlimits[i];
+          int resource = libcrun_get_rlimit_resource (rlimit->type);
+
+          if (resource < 0)
+            {
+              libcrun_warning ("unknown rlimit `%s` not applied to the microVM", rlimit->type);
+              continue;
+            }
+
+          xasprintf (&rlimits_strv[n++], "%d=%llu:%llu", resource,
+                     (unsigned long long) rlimit->soft, (unsigned long long) rlimit->hard);
+        }
+
+      /* Appended last, so it takes precedence over an OCI RLIMIT_NOFILE.  */
+      if (nofile > 0)
+        xasprintf (&rlimits_strv[n++], "%d=%d:%d", RLIMIT_NOFILE, nofile, nofile);
+
+      ret = n > 0 ? krun_set_rlimits (ctx_id, (const char *const *) rlimits_strv) : 0;
+
+      for (i = 0; i < n; i++)
+        free (rlimits_strv[i]);
+
+      if (UNLIKELY (ret < 0))
+        return crun_make_error (err, -ret, "could not set the microVM rlimits");
+    }
+
+  /* Environment variables for the guest init.  krun_set_env replaces the
+     entire environment, so every variable that must reach it has to be
+     collected here and set with a single call.  */
+  {
+    char port_env[64], watches_env[64], instances_env[64];
+    const char *guest_env[5];
+    size_t genv_n = 0;
+    int honor_user, watches, instances;
+
+    exec_server = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.exec_server", "exec_server");
+    if (exec_server > 0)
+      {
+        int32_t (*krun_add_vsock_port2) (uint32_t ctx_id, uint32_t port, const char *c_filepath, bool listen);
+
+        if (kconf->sev || kconf->awsnitro)
+          return crun_make_error (err, 0, "the exec server is not supported with the sev and aws-nitro flavors");
+
+        krun_add_vsock_port2 = dlsym (handle, "krun_add_vsock_port2");
+        if (krun_add_vsock_port2 == NULL)
+          return crun_make_error (err, 0, "exec server requested but could not find symbol `krun_add_vsock_port2` in the krun library");
+
+        /* Remove a stale socket possibly left by a previous run of this container.  */
+        unlink (KRUN_EXEC_SOCK_FILE);
+
+        ret = krun_add_vsock_port2 (ctx_id, KRUN_EXEC_VSOCK_PORT, KRUN_EXEC_SOCK_FILE, true);
+        if (UNLIKELY (ret < 0))
+          return crun_make_error (err, -ret, "could not configure the krun exec vsock port");
+
+        snprintf (port_env, sizeof (port_env), "KRUN_EXEC_PORT=%u", KRUN_EXEC_VSOCK_PORT);
+        guest_env[genv_n++] = port_env;
+      }
+
+    /* Run the workload as the user from the OCI configuration, instead of
+       the libkrun default of running everything as root.  */
+    honor_user = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.honor_user", "honor_user");
+    if (honor_user > 0)
+      guest_env[genv_n++] = "KRUN_HONOR_USER=1";
+
+    /* Raise the inotify limits in the guest, e.g. for IDE file watchers.  */
+    watches = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.inotify_max_user_watches", "inotify_max_user_watches");
+    if (watches > 0)
+      {
+        snprintf (watches_env, sizeof (watches_env), "KRUN_INOTIFY_WATCHES=%d", watches);
+        guest_env[genv_n++] = watches_env;
+      }
+
+    instances = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.inotify_max_user_instances", "inotify_max_user_instances");
+    if (instances > 0)
+      {
+        snprintf (instances_env, sizeof (instances_env), "KRUN_INOTIFY_INSTANCES=%d", instances);
+        guest_env[genv_n++] = instances_env;
+      }
+
+    if (genv_n > 0)
+      {
+        int32_t (*krun_set_env) (uint32_t ctx_id, const char *const envp[]);
+
+        guest_env[genv_n] = NULL;
+
+        krun_set_env = dlsym (handle, "krun_set_env");
+        if (krun_set_env == NULL)
+          return crun_make_error (err, 0, "could not find symbol `krun_set_env` in the krun library");
+
+        ret = krun_set_env (ctx_id, guest_env);
+        if (UNLIKELY (ret < 0))
+          return crun_make_error (err, -ret, "could not set the krun guest environment variables");
+      }
+  }
 
   if (kconf->use_passt)
     {
@@ -457,6 +623,15 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
   if (! kconf->awsnitro && ! kconf->has_kvm)
     error (EXIT_FAILURE, 0, "`/dev/kvm` unavailable");
 
+  /* Spawn passt now instead of at configure time: the container network
+     namespace is guaranteed to be fully set up at this point.  */
+  if (kconf->use_passt)
+    {
+      ret = libkrun_start_passt (kconf);
+      if (UNLIKELY (ret < 0))
+        error (EXIT_FAILURE, 0, "could not start passt");
+    }
+
   handle = kconf->handle;
   ctx_id = kconf->ctx_id;
 
@@ -553,7 +728,63 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
       error (EXIT_FAILURE, errcode, "could not configure krun vm");
     }
 
+  /* Configure the virtiofs cache policy, if requested.  "always" performs
+     considerably better, but the guest can see stale file contents if files
+     are also modified from the host side.  */
+  {
+    const char *cache = find_annotation (container, "krun.virtiofs_cache");
+
+    if (cache == NULL && kconf->config_tree != NULL)
+      {
+        json_object *val = json_object_object_get (kconf->config_tree, "virtiofs_cache");
+        if (val != NULL && json_object_is_type (val, json_type_string))
+          cache = json_object_get_string (val);
+      }
+
+    if (cache != NULL)
+      {
+        if (strcmp (cache, "never") != 0 && strcmp (cache, "auto") != 0 && strcmp (cache, "always") != 0)
+          error (EXIT_FAILURE, 0, "invalid krun.virtiofs_cache value `%s`, expected `never`, `auto` or `always`", cache);
+        setenv ("KRUN_VIRTIOFS_CACHE", cache, 1);
+      }
+
+    /* Writeback caching considerably improves the throughput of small
+       writes; the host observes them slightly later.  */
+    if (libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.virtiofs_writeback", "virtiofs_writeback") > 0)
+      setenv ("KRUN_VIRTIOFS_WRITEBACK", "1", 1);
+
+    /* DAX maps the host page cache directly into the guest, greatly speeding
+       up mmap-heavy and cold workloads (executable loading, shell startup)
+       at the cost of a shared-memory window sized by virtiofs_shm_size.  */
+    if (libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.virtiofs_dax", "virtiofs_dax") > 0)
+      setenv ("KRUN_VIRTIOFS_DAX", "1", 1);
+
+
+    /* How long the guest may cache file attributes and directory entries.
+       Larger values reduce metadata round trips; changes made from the host
+       side can take up to this long to become visible in the microVM.  */
+    {
+      int timeout = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.virtiofs_timeout", "virtiofs_timeout");
+
+      if (timeout >= 0)
+        {
+          char timeout_str[16];
+
+          snprintf (timeout_str, sizeof (timeout_str), "%d", timeout);
+          setenv ("KRUN_VIRTIOFS_TIMEOUT", timeout_str, 1);
+        }
+    }
+  }
+
   json_object_put (kconf->config_doc);
+
+  if (! kconf->awsnitro && kconf->kvm_fd >= 0)
+    {
+      char kvm_fd_str[16];
+
+      snprintf (kvm_fd_str, sizeof (kvm_fd_str), "%d", kconf->kvm_fd);
+      setenv ("KRUN_KVM_FD", kvm_fd_str, 1);
+    }
 
   ret = krun_start_enter (ctx_id);
   if (UNLIKELY (ret < 0))
@@ -562,24 +793,581 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
   return ret;
 }
 
+extern char **environ;
+
 static int
-libkrun_start_passt (void *cookie, libcrun_container_t *container)
+exec_read_full (int fd, void *buf, size_t len)
 {
-  struct krun_config *kconf = (struct krun_config *) cookie;
-  pid_t pid;
+  size_t done = 0;
+
+  while (done < len)
+    {
+      ssize_t n = TEMP_FAILURE_RETRY (read (fd, (char *) buf + done, len - done));
+      if (n == 0)
+        return -1;
+      if (n < 0)
+        {
+          struct pollfd pfd;
+
+          if (errno != EAGAIN)
+            return -1;
+
+          /* The fd can be non-blocking; wait until more data arrives.  */
+          pfd.fd = fd;
+          pfd.events = POLLIN;
+          if (TEMP_FAILURE_RETRY (poll (&pfd, 1, -1)) < 0)
+            return -1;
+          continue;
+        }
+      done += n;
+    }
+  return 0;
+}
+
+static int
+exec_write_full (int fd, const void *buf, size_t len)
+{
+  size_t done = 0;
+
+  while (done < len)
+    {
+      ssize_t n = write (fd, (const char *) buf + done, len - done);
+      if (n < 0)
+        {
+          if (errno == EINTR || errno == EAGAIN)
+            continue;
+          return -1;
+        }
+      done += n;
+    }
+  return 0;
+}
+
+static int
+exec_send_frame (int fd, unsigned char type, const void *buf, uint32_t len)
+{
+  unsigned char hdr[5];
+
+  hdr[0] = type;
+  hdr[1] = len & 0xff;
+  hdr[2] = (len >> 8) & 0xff;
+  hdr[3] = (len >> 16) & 0xff;
+  hdr[4] = (len >> 24) & 0xff;
+
+  if (exec_write_full (fd, hdr, sizeof (hdr)) < 0)
+    return -1;
+  if (len && exec_write_full (fd, buf, len) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+exec_recv_frame_header (int fd, unsigned char *type, uint32_t *len)
+{
+  unsigned char hdr[5];
+
+  if (exec_read_full (fd, hdr, sizeof (hdr)) < 0)
+    return -1;
+
+  *type = hdr[0];
+  *len = (uint32_t) hdr[1] | ((uint32_t) hdr[2] << 8) | ((uint32_t) hdr[3] << 16) | ((uint32_t) hdr[4] << 24);
+
+  if (*len > EXEC_MAX_PAYLOAD)
+    return -1;
+  return 0;
+}
+
+/* Connect to the exec server socket and wait for its hello frame.  The
+ * microVM might still be booting, so retry until the timeout expires.
+ * Returns the connected socket, or exits on failure.
+ */
+static int
+exec_connect_server (void)
+{
+  struct sockaddr_un addr;
+  time_t deadline = time (NULL) + KRUN_EXEC_CONNECT_TIMEOUT_SEC;
+
+  memset (&addr, 0, sizeof (addr));
+  addr.sun_family = AF_UNIX;
+  strncpy (addr.sun_path, KRUN_EXEC_SOCK_FILE, sizeof (addr.sun_path) - 1);
+
+  for (;;)
+    {
+      struct pollfd pfd;
+      unsigned char type;
+      uint32_t len;
+      int ret;
+      int fd;
+
+      fd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (UNLIKELY (fd < 0))
+        error (EXIT_FAILURE, errno, "create exec socket");
+
+      ret = connect (fd, (struct sockaddr *) &addr, sizeof (addr));
+      if (ret == 0)
+        {
+          /* Wait for the hello frame from the exec server.  If the
+           * connection is closed instead, the server inside the VM is
+           * not (yet) listening on the vsock port.  */
+          pfd.fd = fd;
+          pfd.events = POLLIN;
+          ret = poll (&pfd, 1, 1000);
+          if (ret > 0 && exec_recv_frame_header (fd, &type, &len) == 0
+              && type == EXEC_FRAME_HELLO && len == 0)
+            return fd;
+        }
+      else if (errno != ENOENT && errno != ECONNREFUSED && errno != EAGAIN
+               && errno != EINTR && errno != EACCES)
+        error (EXIT_FAILURE, errno, "connect to `%s`", KRUN_EXEC_SOCK_FILE);
+
+      close (fd);
+
+      if (time (NULL) >= deadline)
+        error (EXIT_FAILURE, 0, "timeout waiting for the exec server in the microVM; was the container started with the `krun.exec_server` annotation?");
+
+      usleep (100 * 1000);
+    }
+}
+
+static char *
+exec_build_request (const char *pathname, char *const argv[],
+                    runtime_spec_schema_config_schema_process *process)
+{
+  cleanup_free char *cwd = NULL;
+  json_object *root, *args, *env;
+  const char *str;
+  char *ret;
+  size_t i;
+
+  root = json_object_new_object ();
+  if (root == NULL)
+    return NULL;
+
+  args = json_object_new_array ();
+  for (i = 0; argv[i]; i++)
+    json_object_array_add (args, json_object_new_string (argv[i]));
+  json_object_object_add (root, "args", args);
+
+  /* The process environment was already applied to the current process,
+     so it also accounts for merged and default variables.  */
+  env = json_object_new_array ();
+  for (i = 0; environ[i]; i++)
+    json_object_array_add (env, json_object_new_string (environ[i]));
+  json_object_object_add (root, "env", env);
+
+  if (pathname)
+    json_object_object_add (root, "path", json_object_new_string (pathname));
+
+  cwd = getcwd (NULL, 0);
+  if (cwd)
+    json_object_object_add (root, "cwd", json_object_new_string (cwd));
+
+  json_object_object_add (root, "terminal", json_object_new_boolean (process->terminal));
+
+  if (process->user)
+    {
+      json_object_object_add (root, "uid", json_object_new_int64 (process->user->uid));
+      json_object_object_add (root, "gid", json_object_new_int64 (process->user->gid));
+
+      if (process->user->additional_gids_len > 0)
+        {
+          json_object *gids = json_object_new_array ();
+
+          for (i = 0; i < process->user->additional_gids_len; i++)
+            json_object_array_add (gids, json_object_new_int64 (process->user->additional_gids[i]));
+          json_object_object_add (root, "additional_gids", gids);
+        }
+
+      if (process->user->umask_present)
+        json_object_object_add (root, "umask", json_object_new_int64 (process->user->umask));
+    }
+  else
+    {
+      json_object_object_add (root, "uid", json_object_new_int64 (getuid ()));
+      json_object_object_add (root, "gid", json_object_new_int64 (getgid ()));
+    }
+
+  if (process->terminal)
+    {
+      struct winsize ws;
+
+      /* Pass the initial window size with the request, so it is already
+         set when the new process starts.  */
+      if (ioctl (STDIN_FILENO, TIOCGWINSZ, &ws) == 0)
+        {
+          json_object_object_add (root, "rows", json_object_new_int64 (ws.ws_row));
+          json_object_object_add (root, "cols", json_object_new_int64 (ws.ws_col));
+        }
+    }
+
+  str = json_object_to_json_string_ext (root, JSON_C_TO_STRING_PLAIN);
+  ret = str ? xstrdup (str) : NULL;
+  json_object_put (root);
+
+  return ret;
+}
+
+static int exec_sig_pipe_w = -1;
+
+static void
+exec_sig_handler (int sig)
+{
+  unsigned char b = (unsigned char) sig;
+
+  if (exec_sig_pipe_w >= 0)
+    if (write (exec_sig_pipe_w, &b, 1) < 0)
+      {
+        /* Nothing we can do about it.  */
+      }
+}
+
+/* Frames queued for the exec server that could not be written yet.  Stdin
+ * is only read while the queue is empty, so it stays small: at most one
+ * stdin frame plus a few control frames.
+ */
+struct exec_out_queue
+{
+  unsigned char buf[EXEC_IO_BUF_SIZE + 512];
+  size_t len;
+  size_t off;
+  bool broken;
+};
+
+static void
+exec_queue_frame (struct exec_out_queue *q, unsigned char type, const void *data, uint32_t len)
+{
+  if (q->broken)
+    return;
+
+  if (q->off > 0)
+    {
+      memmove (q->buf, q->buf + q->off, q->len);
+      q->off = 0;
+    }
+
+  /* Should never happen: stdin, the only large payload, is read only when
+   * the queue is empty.  Drop the frame instead of overflowing.  */
+  if (5 + (size_t) len > sizeof (q->buf) - q->len)
+    return;
+
+  q->buf[q->len++] = type;
+  q->buf[q->len++] = len & 0xff;
+  q->buf[q->len++] = (len >> 8) & 0xff;
+  q->buf[q->len++] = (len >> 16) & 0xff;
+  q->buf[q->len++] = (len >> 24) & 0xff;
+  if (len)
+    {
+      memcpy (q->buf + q->len, data, len);
+      q->len += len;
+    }
+}
+
+/* Write as much of the queue as the (non-blocking) socket accepts.  If the
+ * peer is gone, mark the queue as broken instead of failing: the exec
+ * server might still deliver the exit code that is already in flight.
+ */
+static void
+exec_flush_queue (struct exec_out_queue *q, int sock)
+{
+  while (q->len > 0 && ! q->broken)
+    {
+      ssize_t n = write (sock, q->buf + q->off, q->len);
+
+      if (n < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          if (errno == EAGAIN)
+            return;
+          q->broken = true;
+          q->len = 0;
+          q->off = 0;
+          return;
+        }
+
+      q->off += n;
+      q->len -= n;
+    }
+
+  if (q->len == 0)
+    q->off = 0;
+}
+
+static void
+exec_queue_winsize (struct exec_out_queue *q)
+{
+  unsigned char buf[4];
+  struct winsize ws;
+
+  if (ioctl (STDIN_FILENO, TIOCGWINSZ, &ws) < 0)
+    return;
+
+  buf[0] = ws.ws_row & 0xff;
+  buf[1] = (ws.ws_row >> 8) & 0xff;
+  buf[2] = ws.ws_col & 0xff;
+  buf[3] = (ws.ws_col >> 8) & 0xff;
+
+  exec_queue_frame (q, EXEC_FRAME_WINSIZE, buf, sizeof (buf));
+}
+
+/* Proxy stdio between the current process and the exec server, then exit
+ * with the exit code of the remote process.  Never returns.
+ */
+static void
+exec_proxy (int sock, bool terminal)
+{
+  const int fwd_signals[] = { SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1, SIGUSR2 };
+  char buf[EXEC_IO_BUF_SIZE];
+  struct exec_out_queue outq = { .len = 0, .off = 0, .broken = false };
+  struct sigaction sa;
+  int sig_pipe[2];
+  bool stdin_open = true;
+  size_t i;
+  int ret;
+
+  if (pipe2 (sig_pipe, O_CLOEXEC) < 0)
+    error (EXIT_FAILURE, errno, "create signal pipe");
+  exec_sig_pipe_w = sig_pipe[1];
+
+  memset (&sa, 0, sizeof (sa));
+  sa.sa_handler = exec_sig_handler;
+  for (i = 0; i < sizeof (fwd_signals) / sizeof (fwd_signals[0]); i++)
+    sigaction (fwd_signals[i], &sa, NULL);
+  if (terminal)
+    sigaction (SIGWINCH, &sa, NULL);
+
+  signal (SIGPIPE, SIG_IGN);
+
+  /* Writes to the exec server must not block, or the proxy could miss an
+   * exit notification while the microVM is not consuming stdin.  Reads
+   * handle EAGAIN by polling (see exec_read_full).  */
+  ret = fcntl (sock, F_GETFL);
+  if (ret >= 0)
+    fcntl (sock, F_SETFL, ret | O_NONBLOCK);
+
+  if (terminal)
+    {
+      struct termios tio;
+
+      /* The remote pty inside the VM has the line discipline; put the
+       * local one in raw mode so input and output pass through
+       * unmodified.  There is no need to restore it: the local pty was
+       * created for this exec session and dies with it.  */
+      if (tcgetattr (STDIN_FILENO, &tio) == 0)
+        {
+          cfmakeraw (&tio);
+          tcsetattr (STDIN_FILENO, TCSANOW, &tio);
+        }
+    }
+
+  for (;;)
+    {
+      struct pollfd pfds[3];
+      int nfds = 0;
+      int stdin_idx = -1, sock_idx = -1, sig_idx = -1;
+
+      pfds[nfds].fd = sock;
+      pfds[nfds].events = POLLIN | (outq.len > 0 ? POLLOUT : 0);
+      sock_idx = nfds++;
+
+      pfds[nfds].fd = sig_pipe[0];
+      pfds[nfds].events = POLLIN;
+      sig_idx = nfds++;
+
+      /* Take more stdin only once the previous frame was flushed, so the
+       * microVM applies backpressure instead of the queue growing.  */
+      if (stdin_open && outq.len == 0 && ! outq.broken)
+        {
+          pfds[nfds].fd = STDIN_FILENO;
+          pfds[nfds].events = POLLIN;
+          stdin_idx = nfds++;
+        }
+
+      ret = poll (pfds, nfds, -1);
+      if (ret < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          error (EXIT_FAILURE, errno, "poll");
+        }
+
+      if (pfds[sock_idx].revents & POLLOUT)
+        exec_flush_queue (&outq, sock);
+
+      if (sig_idx >= 0 && (pfds[sig_idx].revents & POLLIN))
+        {
+          unsigned char sig;
+
+          if (exec_read_full (sig_pipe[0], &sig, 1) == 0)
+            {
+              if (sig == SIGWINCH)
+                exec_queue_winsize (&outq);
+              else
+                {
+                  unsigned char sig_buf[4] = { sig, 0, 0, 0 };
+                  exec_queue_frame (&outq, EXEC_FRAME_SIGNAL, sig_buf, sizeof (sig_buf));
+                }
+              exec_flush_queue (&outq, sock);
+            }
+        }
+
+      if (stdin_idx >= 0 && (pfds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)))
+        {
+          ssize_t n = -1;
+
+          if ((pfds[stdin_idx].revents & POLLNVAL) == 0)
+            n = TEMP_FAILURE_RETRY (read (STDIN_FILENO, buf, sizeof (buf)));
+
+          if (n > 0)
+            exec_queue_frame (&outq, EXEC_FRAME_STDIN, buf, n);
+          else
+            {
+              /* A pty returns EIO when the peer is gone; treat any
+               * error as EOF.  */
+              exec_queue_frame (&outq, EXEC_FRAME_STDIN_EOF, NULL, 0);
+              stdin_open = false;
+            }
+          exec_flush_queue (&outq, sock);
+        }
+
+      if (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
+        {
+          unsigned char type;
+          uint32_t len;
+
+          if (exec_recv_frame_header (sock, &type, &len) < 0)
+            error (EXIT_FAILURE, 0, "lost connection to the exec server");
+
+          switch (type)
+            {
+            case EXEC_FRAME_STDOUT:
+            case EXEC_FRAME_STDERR:
+              {
+                int out_fd = type == EXEC_FRAME_STDOUT ? STDOUT_FILENO : STDERR_FILENO;
+
+                while (len > 0)
+                  {
+                    uint32_t chunk = len > sizeof (buf) ? sizeof (buf) : len;
+
+                    if (exec_read_full (sock, buf, chunk) < 0)
+                      error (EXIT_FAILURE, 0, "lost connection to the exec server");
+                    if (exec_write_full (out_fd, buf, chunk) < 0)
+                      error (EXIT_FAILURE, errno, "write to stdio");
+                    len -= chunk;
+                  }
+              }
+              break;
+
+            case EXEC_FRAME_EXIT:
+              {
+                unsigned char code_buf[4];
+                int code = 255;
+
+                if (len == sizeof (code_buf) && exec_read_full (sock, code_buf, sizeof (code_buf)) == 0)
+                  code = code_buf[0] | (code_buf[1] << 8) | (code_buf[2] << 16) | (code_buf[3] << 24);
+
+                exit (code & 0xff);
+              }
+
+            case EXEC_FRAME_ERROR:
+              {
+                cleanup_free char *msg = xmalloc (len + 1);
+
+                if (exec_read_full (sock, msg, len) < 0)
+                  error (EXIT_FAILURE, 0, "lost connection to the exec server");
+                msg[len] = '\0';
+                error (EXIT_FAILURE, 0, "exec server: %s", msg);
+              }
+
+            default:
+              /* Unknown frame, drain its payload.  */
+              while (len > 0)
+                {
+                  uint32_t chunk = len > sizeof (buf) ? sizeof (buf) : len;
+
+                  if (exec_read_full (sock, buf, chunk) < 0)
+                    error (EXIT_FAILURE, 0, "lost connection to the exec server");
+                  len -= chunk;
+                }
+              break;
+            }
+        }
+    }
+}
+
+/* Return a positive value if the exec server is enabled for the container,
+ * checking the "krun.exec_server" annotation and the krun_vm.json
+ * configuration file.
+ */
+static int
+libkrun_exec_server_enabled (libcrun_container_t *container)
+{
+  cleanup_free char *config = NULL;
+  json_object *config_tree = NULL;
+  cleanup_close int fd = -1;
+  libcrun_error_t err = NULL;
+  int enabled;
+  int ret;
+
+  /* This runs after joining the container namespaces, so the vm config
+   * file, if present, is at the root of the file system.  */
+  fd = open (KRUN_VM_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd >= 0)
+    {
+      ret = read_all_fd (fd, KRUN_VM_FILE, &config, NULL, &err);
+      if (UNLIKELY (ret < 0))
+        crun_error_release (&err);
+      else
+        {
+          ret = parse_json_file (&config_tree, config, NULL, &err);
+          if (UNLIKELY (ret < 0))
+            crun_error_release (&err);
+        }
+    }
+
+  enabled = libkrun_parse_resource_configuration (config_tree, container, "krun.exec_server", "exec_server");
+
+  if (config_tree)
+    json_object_put (config_tree);
+
+  return enabled;
+}
+
+static int
+libkrun_exec_func (void *cookie arg_unused, libcrun_container_t *container, const char *pathname,
+                   char *const argv[], runtime_spec_schema_config_schema_process *process)
+{
+  int sock;
+  cleanup_free char *request = NULL;
+
+  if (libkrun_exec_server_enabled (container) <= 0)
+    error (EXIT_FAILURE, 0, "exec is not supported with the krun handler unless the container is created with the `krun.exec_server` annotation set to `1`");
+
+  request = exec_build_request (pathname, argv, process);
+  if (UNLIKELY (request == NULL))
+    error (EXIT_FAILURE, 0, "could not build the exec request");
+
+  sock = exec_connect_server ();
+
+  if (exec_send_frame (sock, EXEC_FRAME_REQUEST, request, strlen (request)) < 0)
+    error (EXIT_FAILURE, 0, "lost connection to the exec server");
+
+  exec_proxy (sock, process->terminal);
+
+  /* Not reached.  */
+  return -1;
+}
+
+static int
+libkrun_spawn_passt (struct krun_config *kconf, bool forward_all)
+{
   char *passt_argv[10];
   char fd_as_str[16];
-  int use_passt;
   int argv_idx;
+  pid_t pid;
   int status;
   int null;
   int ret;
-
-  use_passt = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.use_passt", "use_passt");
-  if (use_passt > 0)
-    kconf->use_passt = 1;
-  else
-    return 0;
 
   ret = socketpair (AF_UNIX, SOCK_STREAM, 0, kconf->passt_fds);
   if (UNLIKELY (ret < 0))
@@ -588,13 +1376,20 @@ libkrun_start_passt (void *cookie, libcrun_container_t *container)
 
   argv_idx = 0;
   passt_argv[argv_idx++] = (char *) "passt";
-  passt_argv[argv_idx++] = (char *) "-t";
-  passt_argv[argv_idx++] = (char *) "all";
+
+  if (forward_all)
+    {
+      passt_argv[argv_idx++] = (char *) "-t";
+      passt_argv[argv_idx++] = (char *) "all";
+    }
 
   if (! kconf->has_awsnitro)
     {
-      passt_argv[argv_idx++] = (char *) "-u";
-      passt_argv[argv_idx++] = (char *) "all";
+      if (forward_all)
+        {
+          passt_argv[argv_idx++] = (char *) "-u";
+          passt_argv[argv_idx++] = (char *) "all";
+        }
       passt_argv[argv_idx++] = (char *) "--no-dhcp-dns";
     }
 
@@ -610,10 +1405,24 @@ libkrun_start_passt (void *cookie, libcrun_container_t *container)
 
   pid = fork ();
   if (pid < 0)
-    return pid;
-  else if (pid == 0)
     {
       close (kconf->passt_fds[PASST_FD_PARENT]);
+      close (kconf->passt_fds[PASST_FD_CHILD]);
+      return pid;
+    }
+  else if (pid == 0)
+    {
+      struct rlimit rl;
+
+      close (kconf->passt_fds[PASST_FD_PARENT]);
+
+      /* Forwarding all ports requires a socket per port, make as many file
+         descriptors as possible available to passt.  */
+      if (getrlimit (RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max)
+        {
+          rl.rlim_cur = rl.rlim_max;
+          setrlimit (RLIMIT_NOFILE, &rl);
+        }
 
       null = open ("/dev/null", O_WRONLY);
       if (null == -1)
@@ -622,11 +1431,13 @@ libkrun_start_passt (void *cookie, libcrun_container_t *container)
       // Redirect passt's stdout and stderr to /dev/null, as closing them here
       // instead will cause passt to exit with an error.
       dup2 (null, STDOUT_FILENO);
-      dup2 (null, STDERR_FILENO);
+      if (getenv ("KRUN_PASST_STDERR") == NULL)
+        dup2 (null, STDERR_FILENO);
       close (null);
 
       execvp ("passt", passt_argv);
       // Only reachable on error.
+      dprintf (2, "krun: could not execute passt: %s\n", strerror (errno));
       _exit (EXIT_FAILURE);
     }
 
@@ -635,7 +1446,158 @@ libkrun_start_passt (void *cookie, libcrun_container_t *container)
   // Wait for passt to daemonize itself.
   waitpid (pid, &status, 0);
   if (! (WIFEXITED (status)) || WEXITSTATUS (status) != 0)
+    {
+      close (kconf->passt_fds[PASST_FD_PARENT]);
+      return -1;
+    }
+
+  return 0;
+}
+
+/* The passt launcher process.  Never returns.
+
+   passt cannot be spawned at configure time: with a custom user namespace
+   mapping the container network namespace is only set up by the engine
+   between "create" and "start", and passt fails if it finds no usable
+   interface.  It also cannot be spawned at start time from the container
+   process, which by then has pivoted into a rootfs that does not contain
+   the passt binary.  Instead, this launcher is forked at configure time and
+   keeps the original mount namespace; at start time it is told to spawn
+   passt and sends back the network socket.  */
+static void __attribute__ ((noreturn))
+libkrun_passt_launcher (struct krun_config *kconf, int control_fd)
+{
+  libcrun_error_t err = NULL;
+  char cmd = 0;
+  int ret;
+
+  /* Detach from the container mount namespace, so the pivot_root done
+     later by the container process doesn't take away the host file system
+     view (and the passt binary with it).  */
+  if (unshare (CLONE_NEWNS) < 0)
+    {
+      dprintf (2, "krun: passt launcher: unshare: %s\n", strerror (errno));
+      _exit (EXIT_FAILURE);
+    }
+
+  /* Stop any mount propagation, or the container umounts and pivot_root
+     would also strip this copy of the mount tree.  */
+  if (mount (NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0)
+    {
+      dprintf (2, "krun: passt launcher: could not make mounts private: %s\n", strerror (errno));
+      _exit (EXIT_FAILURE);
+    }
+
+  /* Tell the parent the mount namespace was detached: it must not
+     proceed to pivot_root before that.  */
+  ret = TEMP_FAILURE_RETRY (write (control_fd, "R", 1));
+  if (ret != 1)
+    _exit (EXIT_FAILURE);
+
+  /* Wait for the start signal.  */
+  ret = TEMP_FAILURE_RETRY (read (control_fd, &cmd, 1));
+  if (ret != 1 || cmd != 'G')
+    _exit (EXIT_FAILURE);
+
+  ret = libkrun_spawn_passt (kconf, true);
+  if (ret < 0)
+    {
+      /* Forwarding all ports needs a file descriptor per port, which can
+         exceed RLIMIT_NOFILE.  Fall back to no inbound forwarding: outbound
+         traffic and the guest's own loopback still work.  */
+      dprintf (2, "krun: passt could not forward all ports (is RLIMIT_NOFILE too low?), retrying without inbound port forwarding\n");
+
+      ret = libkrun_spawn_passt (kconf, false);
+      if (ret < 0)
+        _exit (EXIT_FAILURE);
+    }
+
+  ret = send_fd_to_socket (control_fd, kconf->passt_fds[PASST_FD_PARENT], &err);
+  if (UNLIKELY (ret < 0))
+    {
+      crun_error_release (&err);
+      _exit (EXIT_FAILURE);
+    }
+
+  _exit (EXIT_SUCCESS);
+}
+
+/* Fork the passt launcher, which spawns passt when the container is
+   started (see libkrun_start_passt).  */
+static int
+libkrun_prepare_passt (void *cookie, libcrun_container_t *container, libcrun_error_t *err)
+{
+  struct krun_config *kconf = (struct krun_config *) cookie;
+  int control_fds[2];
+  int use_passt;
+  pid_t pid;
+  int ret;
+
+  use_passt = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.use_passt", "use_passt");
+  if (use_passt > 0)
+    kconf->use_passt = 1;
+  else
+    return 0;
+
+  ret = socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, control_fds);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "socketpair");
+
+  pid = fork ();
+  if (UNLIKELY (pid < 0))
+    {
+      close (control_fds[0]);
+      close (control_fds[1]);
+      return crun_make_error (err, errno, "fork passt launcher");
+    }
+
+  if (pid == 0)
+    {
+      close (control_fds[0]);
+      libkrun_passt_launcher (kconf, control_fds[1]);
+    }
+
+  close (control_fds[1]);
+  kconf->passt_launcher_fd = control_fds[0];
+  kconf->passt_launcher_pid = pid;
+
+  /* Wait until the launcher detached from the mount namespace: from this
+     point on it is unaffected by the upcoming pivot_root.  */
+  {
+    char status = 0;
+
+    ret = TEMP_FAILURE_RETRY (read (kconf->passt_launcher_fd, &status, 1));
+    if (UNLIKELY (ret != 1 || status != 'R'))
+      return crun_make_error (err, 0, "the passt launcher could not be set up");
+  }
+
+  return 0;
+}
+
+static int
+libkrun_start_passt (struct krun_config *kconf)
+{
+  libcrun_error_t err = NULL;
+  int status;
+  int ret;
+
+  ret = TEMP_FAILURE_RETRY (write (kconf->passt_launcher_fd, "G", 1));
+  if (UNLIKELY (ret != 1))
     return -1;
+
+  ret = receive_fd_from_socket (kconf->passt_launcher_fd, &err);
+  if (UNLIKELY (ret < 0))
+    {
+      crun_error_release (&err);
+      TEMP_FAILURE_RETRY (waitpid (kconf->passt_launcher_pid, &status, 0));
+      return -1;
+    }
+  kconf->passt_fds[PASST_FD_PARENT] = ret;
+
+  TEMP_FAILURE_RETRY (waitpid (kconf->passt_launcher_pid, &status, 0));
+
+  close (kconf->passt_launcher_fd);
+  kconf->passt_launcher_fd = -1;
 
   return 0;
 }
@@ -705,9 +1667,9 @@ libkrun_configure_container (void *cookie, enum handler_configure_phase phase,
   if (phase != HANDLER_CONFIGURE_AFTER_MOUNTS)
     return 0;
 
-  ret = libkrun_start_passt (cookie, container);
+  ret = libkrun_prepare_passt (cookie, container, err);
   if (UNLIKELY (ret < 0))
-    return crun_make_error (err, errno, "start passt");
+    return ret;
 
   /* Do nothing if /dev/kvm is already present in spec */
   for (i = 0; i < def->linux->devices_len; i++)
@@ -798,6 +1760,13 @@ libkrun_load (void **cookie, libcrun_error_t *err)
   if (kconf == NULL)
     return crun_make_error (err, 0, "could not allocate memory for krun_config");
   memset (kconf, 0, sizeof (struct krun_config));
+  kconf->passt_launcher_fd = -1;
+
+  /* Open /dev/kvm while still outside the container namespaces: with a
+     custom user namespace mapping the container user might not be able to
+     open it (e.g. it is only accessible through an ACL for the host user).
+     The descriptor is handed over to libkrun when the microVM starts.  */
+  kconf->kvm_fd = open ("/dev/kvm", O_RDWR | O_CLOEXEC);
 
   kconf->handle = dlopen (libkrun_so, RTLD_NOW);
   kconf->handle_sev = dlopen (libkrun_sev_so, RTLD_NOW);
@@ -862,6 +1831,8 @@ libkrun_unload (void *cookie, libcrun_error_t *err)
   struct krun_config *kconf = (struct krun_config *) cookie;
   if (kconf != NULL)
     {
+      if (kconf->kvm_fd >= 0)
+        close (kconf->kvm_fd);
       if (kconf->handle != NULL)
         {
           r = dlclose (kconf->handle);
@@ -985,16 +1956,30 @@ libkrun_close_fds (void *cookie, libcrun_container_t *container, int preserve_fd
 {
   struct krun_config *kconf = (struct krun_config *) cookie;
   int first_fd_to_close = preserve_fds + 3;
-  int passt_fd;
+  int protect[2];
+  size_t n = 0, j;
   int i;
 
-  if (kconf->use_passt)
-    {
-      passt_fd = kconf->passt_fds[PASST_FD_PARENT];
+  /* Descriptors that must survive until the microVM starts: the kvm device
+     and the control socket of the passt launcher (passt itself is spawned
+     after this point, its network socketpair does not exist yet).  */
+  if (kconf->kvm_fd >= 0)
+    protect[n++] = kconf->kvm_fd;
+  if (kconf->use_passt && kconf->passt_launcher_fd >= 0)
+    protect[n++] = kconf->passt_launcher_fd;
 
-      if (first_fd_to_close <= passt_fd)
+  if (n == 2 && protect[0] > protect[1])
+    {
+      int tmp = protect[0];
+      protect[0] = protect[1];
+      protect[1] = tmp;
+    }
+
+  for (j = 0; j < n; j++)
+    {
+      if (first_fd_to_close <= protect[j])
         {
-          for (i = first_fd_to_close; i < passt_fd; i++)
+          for (i = first_fd_to_close; i < protect[j]; i++)
             {
               // If we're closing proc_fd, make sure to invalidate it.
               if (i == container->proc_fd)
@@ -1002,7 +1987,7 @@ libkrun_close_fds (void *cookie, libcrun_container_t *container, int preserve_fd
               close (i);
             }
 
-          first_fd_to_close = passt_fd + 1;
+          first_fd_to_close = protect[j] + 1;
         }
     }
 
@@ -1016,6 +2001,7 @@ struct custom_handler_s handler_libkrun = {
   .load = libkrun_load,
   .unload = libkrun_unload,
   .run_func = libkrun_exec,
+  .exec_func = libkrun_exec_func,
   .configure_container = libkrun_configure_container,
   .modify_oci_configuration = libkrun_modify_oci_configuration,
   .close_fds = libkrun_close_fds,

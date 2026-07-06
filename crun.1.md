@@ -561,6 +561,72 @@ workload natively. Accepts a `.wasm` binary as input and if `.wat` is
 provided it will be automatically compiled into a wasm module. Stdout of
 wasm module is relayed back via crun.
 
+## `krun.exec_server=1`
+
+When the container is run with the `krun` handler, this annotation
+requests libkrun's init to start an exec server inside the microVM,
+listening on a vsock port.  crun uses it to implement `exec` for
+krun-based containers: the new process is spawned inside the microVM
+and its standard streams, terminal and exit code are proxied back to
+the caller.  It requires a libkrun version whose init supports the
+`KRUN_EXEC_PORT` environment variable.
+
+Without this annotation, `exec` is not supported with the `krun`
+handler.
+
+## `krun.honor_user=1`
+
+When the container is run with the `krun` handler, run the workload inside
+the microVM as the user configured in the OCI process specification.  By
+default everything in the microVM runs as root.
+
+## `krun.inotify_max_user_watches=N`, `krun.inotify_max_user_instances=N`
+
+Raise the inotify limits inside the microVM.  The guest kernel scales the
+default limits with the microVM's RAM, which can be too low for workloads
+like IDE file watchers on large source trees.
+
+## `krun.virtiofs_writeback=1`
+
+Enable writeback caching for the microVM's root file system.  It
+considerably improves the throughput of small writes; the host observes
+the writes slightly later (they are flushed on close and fsync).
+
+## `krun.virtiofs_dax=1`
+
+Enable DAX for the microVM's root file system.  DAX maps the host page
+cache directly into the guest, greatly reducing the cost of executable
+loading, shell startup and other cold, mmap-heavy or metadata-heavy
+workloads.  It uses a shared-memory window whose size is controlled by the
+`virtiofs_shm_size` field of the krun VM configuration file.  It can slow
+down large buffered sequential reads, so it is best suited to interactive
+and build workloads rather than streaming I/O.
+
+## `krun.virtiofs_timeout=SECONDS`
+
+How long the microVM may cache file attributes and directory entries for
+its root file system.  The default is 5 seconds.  Larger values reduce
+the metadata round trips of workloads that repeatedly access the same
+paths (builds, shells, language servers); file changes made from the host
+side can take up to this long to become visible inside the microVM.
+
+## `krun.virtiofs_cache=never|auto|always`
+
+Sets the virtiofs caching policy for the microVM's root file system when
+the container is run with the `krun` handler.  The default is `auto`.
+`always` performs considerably better (cached reads and metadata
+operations), but the microVM can observe stale file contents if files are
+modified from the host side (e.g. bind mounts written by host processes)
+while the container is running.  Use it when files are only modified from
+inside the container.
+
+Note that with the default TSI networking, processes inside the microVM
+cannot connect to ports bound on the guest's own loopback interface.
+Workloads that rely on guest-local services (e.g. IDE dev containers)
+should also set the `krun.use_passt=1` annotation, which gives the
+microVM a regular network stack.  This requires libkrun built with the
+`net` feature and passt installed on the host.
+
 ## `org.criu.config=FILE`
 
 This annotation allows specifying a CRIU RPC configuration file.

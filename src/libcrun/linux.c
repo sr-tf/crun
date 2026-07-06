@@ -4389,6 +4389,12 @@ get_rlimit_resource (const char *name)
 }
 
 int
+libcrun_get_rlimit_resource (const char *name)
+{
+  return get_rlimit_resource (name);
+}
+
+int
 libcrun_set_rlimits (runtime_spec_schema_config_schema_process_rlimits_element **new_rlimits, size_t len,
                      libcrun_error_t *err)
 {
