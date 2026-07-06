@@ -58,6 +58,16 @@
 #  define NET_FLAG_DHCP_CLIENT (1 << 1)
 #endif
 
+/* TSI feature flags for krun_add_vsock; defined for building against older
+ * libkrun headers that predate them.
+ */
+#ifndef KRUN_TSI_HIJACK_INET
+#  define KRUN_TSI_HIJACK_INET (1 << 0)
+#endif
+#ifndef KRUN_TSI_HIJACK_UNIX
+#  define KRUN_TSI_HIJACK_UNIX (1 << 1)
+#endif
+
 /* libkrun has a hard-limit of 16 vCPUs per microVM. */
 #define LIBKRUN_MAX_VCPUS 16
 
@@ -439,6 +449,21 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
         if (krun_add_vsock_port2 == NULL)
           return crun_make_error (err, 0, "exec server requested but could not find symbol `krun_add_vsock_port2` in the krun library");
 
+        /* Newer libkrun (>= 2.0) requires the vsock device to be enabled
+           explicitly before mapping a port; older versions create it
+           implicitly.  When passt provides networking the exec port only
+           needs a plain vsock; otherwise enable TSI hijacking so the
+           default TSI networking keeps working.  Best-effort: ignore EEXIST
+           and the symbol being absent on older libkrun.  */
+        {
+          int32_t (*krun_add_vsock) (uint32_t ctx_id, uint32_t tsi_features);
+          uint32_t tsi_features = kconf->use_passt ? 0 : (KRUN_TSI_HIJACK_INET | KRUN_TSI_HIJACK_UNIX);
+
+          krun_add_vsock = dlsym (handle, "krun_add_vsock");
+          if (krun_add_vsock != NULL)
+            krun_add_vsock (ctx_id, tsi_features);
+        }
+
         /* Remove a stale socket possibly left by a previous run of this container.  */
         unlink (KRUN_EXEC_SOCK_FILE);
 
@@ -635,24 +660,26 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
   handle = kconf->handle;
   ctx_id = kconf->ctx_id;
 
-  krun_set_log_level = dlsym (handle, "krun_set_log_level");
   krun_start_enter = dlsym (handle, "krun_start_enter");
-  if (krun_set_log_level == NULL || krun_start_enter == NULL)
+  if (krun_start_enter == NULL)
     error (EXIT_FAILURE, 0, "could not find symbol in the krun library");
 
-  /* Set log level according to crun's verbosity. */
-  switch (libcrun_get_verbosity ())
-    {
-    case LIBCRUN_VERBOSITY_DEBUG:
-      krun_set_log_level (KRUN_LOG_LEVEL_DEBUG);
-      break;
-    case LIBCRUN_VERBOSITY_WARNING:
-      krun_set_log_level (KRUN_LOG_LEVEL_WARN);
-      break;
-    default:
-      krun_set_log_level (KRUN_LOG_LEVEL_ERROR);
-      break;
-    }
+  /* Set log level according to crun's verbosity.  krun_set_log_level was
+     removed in newer libkrun releases, so treat it as optional. */
+  krun_set_log_level = dlsym (handle, "krun_set_log_level");
+  if (krun_set_log_level != NULL)
+    switch (libcrun_get_verbosity ())
+      {
+      case LIBCRUN_VERBOSITY_DEBUG:
+        krun_set_log_level (KRUN_LOG_LEVEL_DEBUG);
+        break;
+      case LIBCRUN_VERBOSITY_WARNING:
+        krun_set_log_level (KRUN_LOG_LEVEL_WARN);
+        break;
+      default:
+        krun_set_log_level (KRUN_LOG_LEVEL_ERROR);
+        break;
+      }
 
   if (kconf->sev)
     {
