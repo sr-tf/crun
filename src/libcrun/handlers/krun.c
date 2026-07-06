@@ -1774,14 +1774,29 @@ libkrun_configure_container (void *cookie, enum handler_configure_phase phase,
   return 0;
 }
 
+/* Open the first available soname from a NULL-terminated candidate list.
+   libkrun's soname tracks its major version, so newer releases are tried
+   first with a fall back to the older ones.  */
+static void *
+libkrun_dlopen (const char *const *candidates)
+{
+  for (; *candidates != NULL; candidates++)
+    {
+      void *handle = dlopen (*candidates, RTLD_NOW);
+      if (handle != NULL)
+        return handle;
+    }
+  return NULL;
+}
+
 static int
 libkrun_load (void **cookie, libcrun_error_t *err)
 {
   int32_t ret;
   struct krun_config *kconf;
-  const char *libkrun_so = "libkrun.so.1";
-  const char *libkrun_sev_so = "libkrun-sev.so.1";
-  const char *libkrun_awsnitro_so = "libkrun-awsnitro.so.1";
+  const char *const libkrun_so[] = { "libkrun.so.2", "libkrun.so.1", NULL };
+  const char *const libkrun_sev_so[] = { "libkrun-sev.so.2", "libkrun-sev.so.1", NULL };
+  const char *const libkrun_awsnitro_so[] = { "libkrun-awsnitro.so.2", "libkrun-awsnitro.so.1", NULL };
 
   kconf = malloc (sizeof (struct krun_config));
   if (kconf == NULL)
@@ -1795,14 +1810,14 @@ libkrun_load (void **cookie, libcrun_error_t *err)
      The descriptor is handed over to libkrun when the microVM starts.  */
   kconf->kvm_fd = open ("/dev/kvm", O_RDWR | O_CLOEXEC);
 
-  kconf->handle = dlopen (libkrun_so, RTLD_NOW);
-  kconf->handle_sev = dlopen (libkrun_sev_so, RTLD_NOW);
-  kconf->handle_awsnitro = dlopen (libkrun_awsnitro_so, RTLD_NOW);
+  kconf->handle = libkrun_dlopen (libkrun_so);
+  kconf->handle_sev = libkrun_dlopen (libkrun_sev_so);
+  kconf->handle_awsnitro = libkrun_dlopen (libkrun_awsnitro_so);
 
   if (kconf->handle == NULL && kconf->handle_sev == NULL && kconf->handle_awsnitro == NULL)
     {
       free (kconf);
-      return crun_make_error (err, 0, "failed to open `%s`, `%s`, and `%s` for krun_config: %s", libkrun_so, libkrun_sev_so, libkrun_awsnitro_so, dlerror ());
+      return crun_make_error (err, 0, "failed to open `%s`, `%s`, and `%s` for krun_config: %s", libkrun_so[0], libkrun_sev_so[0], libkrun_awsnitro_so[0], dlerror ());
     }
 
   kconf->sev = false;
