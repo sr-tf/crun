@@ -68,6 +68,13 @@
 #  define KRUN_TSI_HIJACK_UNIX (1 << 1)
 #endif
 
+/* Flag for krun_add_vsock_port3; defined for building against older libkrun
+ * headers that predate it.
+ */
+#ifndef KRUN_VSOCK_LISTEN_ANY_USER
+#  define KRUN_VSOCK_LISTEN_ANY_USER (1 << 0)
+#endif
+
 /* libkrun has a hard-limit of 16 vCPUs per microVM. */
 #define LIBKRUN_MAX_VCPUS 16
 
@@ -441,12 +448,14 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
     if (exec_server > 0)
       {
         int32_t (*krun_add_vsock_port2) (uint32_t ctx_id, uint32_t port, const char *c_filepath, bool listen);
+        int32_t (*krun_add_vsock_port3) (uint32_t ctx_id, uint32_t port, const char *c_filepath, bool listen, uint32_t flags);
 
         if (kconf->sev || kconf->awsnitro)
           return crun_make_error (err, 0, "the exec server is not supported with the sev and aws-nitro flavors");
 
         krun_add_vsock_port2 = dlsym (handle, "krun_add_vsock_port2");
-        if (krun_add_vsock_port2 == NULL)
+        krun_add_vsock_port3 = dlsym (handle, "krun_add_vsock_port3");
+        if (krun_add_vsock_port2 == NULL && krun_add_vsock_port3 == NULL)
           return crun_make_error (err, 0, "exec server requested but could not find symbol `krun_add_vsock_port2` in the krun library");
 
         /* Newer libkrun (>= 2.0) requires the vsock device to be enabled
@@ -467,7 +476,16 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
         /* Remove a stale socket possibly left by a previous run of this container.  */
         unlink (KRUN_EXEC_SOCK_FILE);
 
-        ret = krun_add_vsock_port2 (ctx_id, KRUN_EXEC_VSOCK_PORT, KRUN_EXEC_SOCK_FILE, true);
+        /* The exec proxy connects to this socket after dropping to the exec
+           process's user, which may differ from the user that owns the
+           socket, so request a socket connectable by any user in the
+           container (it is protected by the container's private mount
+           namespace).  krun_add_vsock_port3 is only in newer libkrun; fall
+           back to port2, in which case exec only works as the socket owner.  */
+        if (krun_add_vsock_port3 != NULL)
+          ret = krun_add_vsock_port3 (ctx_id, KRUN_EXEC_VSOCK_PORT, KRUN_EXEC_SOCK_FILE, true, KRUN_VSOCK_LISTEN_ANY_USER);
+        else
+          ret = krun_add_vsock_port2 (ctx_id, KRUN_EXEC_VSOCK_PORT, KRUN_EXEC_SOCK_FILE, true);
         if (UNLIKELY (ret < 0))
           return crun_make_error (err, -ret, "could not configure the krun exec vsock port");
 
