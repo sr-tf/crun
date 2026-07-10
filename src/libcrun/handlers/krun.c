@@ -75,6 +75,16 @@
 #  define KRUN_VSOCK_LISTEN_ANY_USER (1 << 0)
 #endif
 
+/* Disk image formats for krun_add_disk2; defined for building against older
+ * libkrun headers that predate them.
+ */
+#ifndef KRUN_DISK_FORMAT_RAW
+#  define KRUN_DISK_FORMAT_RAW 0
+#endif
+#ifndef KRUN_DISK_FORMAT_QCOW2
+#  define KRUN_DISK_FORMAT_QCOW2 1
+#endif
+
 /* libkrun has a hard-limit of 16 vCPUs per microVM. */
 #define LIBKRUN_MAX_VCPUS 16
 
@@ -160,6 +170,9 @@ struct krun_config
   json_object *config_doc;
   json_object *config_tree;
   bool use_passt;
+  /* When set (krun.root_disk annotation), boot from this raw ext4 image as
+     the block-device root instead of the virtiofs rootfs.  */
+  const char *root_disk;
 };
 
 /* libkrun handler.  */
@@ -439,8 +452,8 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
      entire environment, so every variable that must reach it has to be
      collected here and set with a single call.  */
   {
-    char port_env[64], watches_env[64], instances_env[64];
-    const char *guest_env[5];
+    char port_env[64], watches_env[64], instances_env[64], binds_env[4096];
+    const char *guest_env[10];
     size_t genv_n = 0;
     int honor_user, watches, instances;
 
@@ -512,6 +525,41 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
       {
         snprintf (instances_env, sizeof (instances_env), "KRUN_INOTIFY_INSTANCES=%d", instances);
         guest_env[genv_n++] = instances_env;
+      }
+
+    /* Block-device root: tell init to pivot from the virtiofs root to the
+       ext4 image, and which host bind mounts to carry across the pivot
+       (otherwise they would be dropped).  init reads these from the env; we
+       set them here rather than via krun_set_root_disk_remount so the
+       container rootfs stays the boot root and the binds remain reachable.
+       Host binds have an absolute source path; virtual filesystems
+       (proc/sysfs/tmpfs/...) do not.  */
+    if (kconf->root_disk != NULL)
+      {
+        int off = snprintf (binds_env, sizeof (binds_env), "KRUN_BLOCK_ROOT_BINDS=");
+        bool any = false;
+        size_t i;
+
+        guest_env[genv_n++] = "KRUN_BLOCK_ROOT_DEVICE=/dev/vda";
+        guest_env[genv_n++] = "KRUN_BLOCK_ROOT_FSTYPE=ext4";
+        /* Note: no mount data string here.  Generic flags like noatime are
+           MS_* flags, not ext4 data options — passing them as data makes ext4
+           mount fail with EINVAL.  */
+
+        for (i = 0; i < def->mounts_len && off > 0 && (size_t) off < sizeof (binds_env); i++)
+          {
+            const char *dst = def->mounts[i]->destination;
+            const char *src = def->mounts[i]->source;
+
+            if (src == NULL || src[0] != '/' || dst == NULL || dst[0] != '/')
+              continue;
+
+            off += snprintf (binds_env + off, sizeof (binds_env) - off, "%s%s", any ? ":" : "", dst);
+            any = true;
+          }
+
+        if (any && off > 0 && (size_t) off < sizeof (binds_env))
+          guest_env[genv_n++] = binds_env;
       }
 
     if (genv_n > 0)
@@ -744,6 +792,82 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
       ret = krun_add_virtiofs2 (ctx_id, virtiofs_tag, "/", virtiofs_shm_size);
       if (UNLIKELY (ret < 0))
         error (EXIT_FAILURE, -ret, "could not add virtiofs root with tag `%s`", virtiofs_tag);
+
+      /* Optionally boot from a block-device root image (krun.root_disk),
+         typically a qcow2 COW overlay backed by a raw base built from the
+         container image.  The virtiofs export above is kept: libkrun's init
+         boots on it, then pivots to the block device, carrying the host bind
+         mounts across (see KRUN_BLOCK_ROOT_BINDS, set in configure_vm).  This
+         gives the whole rootfs near-native metadata speed instead of paying
+         the virtiofs host round-trip for every stat/open.  Format defaults to
+         qcow2 for a .qcow2 path, else raw; override with krun.root_disk_format
+         (raw|qcow2).  */
+      {
+        const char *root_disk = find_annotation (container, "krun.root_disk");
+        const char *root_disk_format = find_annotation (container, "krun.root_disk_format");
+
+        if (root_disk == NULL && kconf->config_tree != NULL)
+          {
+            json_object *val = json_object_object_get (kconf->config_tree, "root_disk");
+            if (val != NULL && json_object_is_type (val, json_type_string))
+              root_disk = json_object_get_string (val);
+          }
+
+        /* Skip gracefully if the image has not been built yet (e.g. the very
+           first container start, before the host build step has run): fall
+           back to the virtiofs root rather than failing to boot.  Warn loudly
+           so a misconfigured disk is not mistaken for a silent slowdown.  */
+        if (root_disk != NULL && root_disk[0] != '\0' && access (root_disk, R_OK) != 0)
+          {
+            libcrun_warning ("krun.root_disk `%s` not readable (%s); booting from the (slower) virtiofs root",
+                             root_disk, strerror (errno));
+            root_disk = NULL;
+          }
+
+        if (root_disk != NULL && root_disk[0] != '\0')
+          {
+            int32_t (*krun_add_disk2) (uint32_t ctx_id, const char *block_id, const char *disk_path, uint32_t disk_format, bool read_only);
+            uint32_t disk_format;
+
+            /* Choose the image format.  Never probe (a probed format on an
+               image a guest can rewrite is a security hazard); decide from the
+               annotation or the filename. */
+            if (root_disk_format != NULL)
+              {
+                if (strcmp (root_disk_format, "qcow2") == 0)
+                  disk_format = KRUN_DISK_FORMAT_QCOW2;
+                else if (strcmp (root_disk_format, "raw") == 0)
+                  disk_format = KRUN_DISK_FORMAT_RAW;
+                else
+                  error (EXIT_FAILURE, 0, "invalid krun.root_disk_format `%s`, expected `raw` or `qcow2`", root_disk_format);
+              }
+            else
+              {
+                size_t len = strlen (root_disk);
+                disk_format = (len >= 6 && strcmp (root_disk + len - 6, ".qcow2") == 0)
+                                ? KRUN_DISK_FORMAT_QCOW2
+                                : KRUN_DISK_FORMAT_RAW;
+              }
+
+            /* Attach as a virtio-blk device.  We deliberately do NOT use
+               krun_set_root_disk_remount: it discards the container rootfs and
+               builds an init-only dummy virtiofs root, which would drop the OCI
+               bind mounts.  Instead we keep the container rootfs virtiofs as the
+               boot root and let our init pivot to the block device itself,
+               carrying the bind mounts across (KRUN_BLOCK_ROOT_* env, set in
+               configure_vm).  krun_add_disk2 handles qcow2 (incl. backing
+               files); it requires libkrun built with BLK=1. */
+            krun_add_disk2 = dlsym (handle, "krun_add_disk2");
+            if (krun_add_disk2 == NULL)
+              error (EXIT_FAILURE, 0, "krun.root_disk requested but `krun_add_disk2` is missing from libkrun (build with BLK=1)");
+
+            ret = krun_add_disk2 (ctx_id, "root", root_disk, disk_format, false);
+            if (UNLIKELY (ret < 0))
+              error (EXIT_FAILURE, -ret, "could not add root disk `%s`", root_disk);
+
+            kconf->root_disk = root_disk;
+          }
+      }
     }
 
   if (kconf->awsnitro)
@@ -1003,9 +1127,19 @@ exec_build_request (const char *pathname, char *const argv[],
   if (pathname)
     json_object_object_add (root, "path", json_object_new_string (pathname));
 
-  cwd = getcwd (NULL, 0);
-  if (cwd)
-    json_object_object_add (root, "cwd", json_object_new_string (cwd));
+  /* Prefer the cwd requested in the OCI process spec.  With a block-device
+     guest root, crun may not have been able to chdir into it host-side (the
+     directory lives in the guest, not crun's rootfs view), so getcwd() would
+     not reflect it; the guest exec server chdirs there itself.  Fall back to
+     the current directory when the spec does not set one.  */
+  if (process->cwd != NULL && process->cwd[0] != '\0')
+    json_object_object_add (root, "cwd", json_object_new_string (process->cwd));
+  else
+    {
+      cwd = getcwd (NULL, 0);
+      if (cwd)
+        json_object_object_add (root, "cwd", json_object_new_string (cwd));
+    }
 
   json_object_object_add (root, "terminal", json_object_new_boolean (process->terminal));
 
