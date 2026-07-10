@@ -554,6 +554,22 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
             if (src == NULL || src[0] != '/' || dst == NULL || dst[0] != '/')
               continue;
 
+            /* Never carry the mount that backs the root-disk image into the
+               guest.  The VMM already holds that image open as the virtio-blk
+               device (opened before the pivot), so the guest does not need it;
+               re-exposing its directory would hand the guest read/write access
+               to its own backing store — and any siblings in the same mount,
+               e.g. the shared base image — which is a needless escape/tamper
+               surface.  Match the mount whose destination is a path-prefix of
+               root_disk (dst, then a '/' or end).  */
+            if (kconf->root_disk != NULL)
+              {
+                size_t dlen = strlen (dst);
+                if (strncmp (kconf->root_disk, dst, dlen) == 0
+                    && (kconf->root_disk[dlen] == '/' || kconf->root_disk[dlen] == '\0'))
+                  continue;
+              }
+
             off += snprintf (binds_env + off, sizeof (binds_env) - off, "%s%s", any ? ":" : "", dst);
             any = true;
           }
