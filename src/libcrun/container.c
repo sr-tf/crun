@@ -3731,7 +3731,12 @@ exec_process_entrypoint (libcrun_context_t *context,
   ret = find_executable (&exec_path, process->args[0], process->cwd, err);
   if (UNLIKELY (ret < 0))
     {
-      if (crun_error_get_errno (err) == ENOENT)
+      /* A custom handler (e.g. krun) may run the workload in a guest whose
+         rootfs is not the container rootfs crun sees here — e.g. a block-device
+         root, where the executable exists in the guest but not in crun's view.
+         Don't fail host-side; defer resolution to the handler (the guest exec
+         server resolves args[0] itself, see the custom_handler branch below).  */
+      if (crun_error_get_errno (err) == ENOENT && custom_handler == NULL)
         return ret;
 
       /* If it fails for any other reason, ignore the failure.  We'll try again the lookup
@@ -3808,7 +3813,16 @@ exec_process_entrypoint (libcrun_context_t *context,
     {
       ret = libcrun_safe_chdir (cwd, err);
       if (UNLIKELY (ret < 0))
-        return ret;
+        {
+          /* A custom handler (e.g. krun) runs the workload in its own guest,
+             whose rootfs — and thus this cwd — crun may not see here (e.g. a
+             block-device root).  The handler's exec_func receives process->cwd
+             and changes directory in the guest itself, so a host-side chdir
+             failure is not fatal.  */
+          if (custom_handler == NULL)
+            return ret;
+          crun_error_release (err);
+        }
     }
 
   if (process->no_new_privileges)
