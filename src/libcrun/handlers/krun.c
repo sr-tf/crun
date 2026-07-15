@@ -903,6 +903,25 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
       if (UNLIKELY (ret < 0))
         error (EXIT_FAILURE, -ret, "could not set enclave execution arguments");
     }
+  else
+    {
+      /* libkrun >= 2.0 no longer creates an implicit console: the console must
+         be added explicitly, or the kernel's `console=hvc0` has no device
+         behind it and the workload's stdio is silently discarded (it runs and
+         its exit code is returned, but no output is relayed).  Add a default
+         virtio-console wired to our stdin/stdout/stderr.  The symbol is absent
+         in libkrun 1.x (which had an implicit console), so skip it there to
+         stay compatible with both. */
+      int32_t (*krun_add_virtio_console_default) (uint32_t ctx_id, int input_fd, int output_fd, int err_fd);
+
+      krun_add_virtio_console_default = dlsym (handle, "krun_add_virtio_console_default");
+      if (krun_add_virtio_console_default != NULL)
+        {
+          ret = krun_add_virtio_console_default (ctx_id, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
+          if (UNLIKELY (ret < 0))
+            error (EXIT_FAILURE, -ret, "could not add the default virtio-console");
+        }
+    }
 
   ret = libkrun_configure_vm (ctx_id, handle, kconf, container, &err);
   if (UNLIKELY (ret))
